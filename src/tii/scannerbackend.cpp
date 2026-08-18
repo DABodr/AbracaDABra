@@ -194,6 +194,19 @@ QUrl ScannerBackend::csvPath() const
     return QUrl::fromLocalFile(m_settings->dataStoragePath + '/' + SCANNER_DIR_NAME);
 }
 
+QJsonObject ScannerBackend::webSnapshot() const
+{
+    QJsonObject snapshot = m_model->toJson();
+    snapshot["scanning"] = m_isScanning;
+    snapshot["startStopEnabled"] = m_isStartStopEnabled;
+    snapshot["scanningEnabled"] = m_isScanningEnabled;
+    snapshot["label"] = m_scanningLabel;
+    snapshot["channel"] = m_progressChannel;
+    snapshot["progress"] = m_progressValue;
+    snapshot["progressMax"] = m_progressMax;
+    return snapshot;
+}
+
 void ScannerBackend::loadFile(const QUrl &fileUrl)
 {
     if (fileUrl.isEmpty())

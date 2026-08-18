@@ -306,15 +306,24 @@ void AudioDecoderFAAD::handleAudioOutput(const NeAACDecFrameInfo &frameInfo, con
         return;
     }
 
+    updateAudioLevels(m_outBufferPtr, m_outputBufferSamples, m_outFifoPtr->numChannels);
+
     // copy data to output FIFO
     int64_t bytesToWrite = m_outputBufferSamples * sizeof(int16_t);
+    emit pcmData(QByteArray(reinterpret_cast<const char *>(m_outBufferPtr), bytesToWrite), m_outFifoPtr->sampleRate,
+                 m_outFifoPtr->numChannels);
 
     // wait for space in ouput buffer
     m_outFifoPtr->mutex.lock();
     uint64_t count = m_outFifoPtr->count;
     while (int64_t(AUDIO_FIFO_SIZE - count) < bytesToWrite)
     {
-        m_outFifoPtr->countChanged.wait(&m_outFifoPtr->mutex);
+        if (!m_outFifoPtr->countChanged.wait(&m_outFifoPtr->mutex, 100))
+        {
+            // Keep decoding live audio when the selected Windows output is suspended.
+            m_outFifoPtr->tail = m_outFifoPtr->head;
+            m_outFifoPtr->count = 0;
+        }
         count = m_outFifoPtr->count;
     }
     m_outFifoPtr->mutex.unlock();

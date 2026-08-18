@@ -46,6 +46,7 @@ AudioDecoder::AudioDecoder(AudioRecorder *recorder, QObject *parent) : QObject(p
 
     m_mp2DecoderHandle = nullptr;
     m_playbackState = PlaybackState::Stopped;
+    m_audioLevelTimer.start();
 
     Q_ASSERT(recorder != nullptr);
     m_recorder = recorder;
@@ -112,6 +113,39 @@ void AudioDecoder::stop()
     deinitMPG123();
 
     emit stopAudio();
+    emit audioLevels(0.0f, 0.0f);
+}
+
+void AudioDecoder::updateAudioLevels(const int16_t *samples, size_t sampleCount, int numChannels)
+{
+    if (samples == nullptr || sampleCount == 0 || numChannels <= 0 || m_audioLevelTimer.elapsed() < 80)
+    {
+        return;
+    }
+    m_audioLevelTimer.restart();
+
+    int peakLeft = 0;
+    int peakRight = 0;
+    const size_t channelCount = static_cast<size_t>(numChannels);
+    for (size_t index = 0; index < sampleCount; index += channelCount)
+    {
+        int left = samples[index];
+        left = left < 0 ? -left : left;
+        peakLeft = qMax(peakLeft, left);
+
+        if (numChannels > 1 && index + 1 < sampleCount)
+        {
+            int right = samples[index + 1];
+            right = right < 0 ? -right : right;
+            peakRight = qMax(peakRight, right);
+        }
+    }
+    if (numChannels == 1)
+    {
+        peakRight = peakLeft;
+    }
+
+    emit audioLevels(qMin(1.0f, peakLeft / 32768.0f), qMin(1.0f, peakRight / 32768.0f));
 }
 
 void AudioDecoder::initMPG123()
@@ -293,14 +327,24 @@ void AudioDecoder::processMP2(RadioControlAudioData *inData)
         }
 #endif  // MP2_DRC_ENABLE
 
+        updateAudioLevels(m_outBufferPtr, m_outputBufferSamples, m_outFifoPtr->numChannels);
+
         int64_t bytesToWrite = m_outputBufferSamples * sizeof(int16_t);
+        emit pcmData(QByteArray(reinterpret_cast<const char *>(m_outBufferPtr), bytesToWrite), m_outFifoPtr->sampleRate,
+                     m_outFifoPtr->numChannels);
 
         // wait for space in ouput buffer
         m_outFifoPtr->mutex.lock();
         uint64_t count = m_outFifoPtr->count;
         while (int64_t(AUDIO_FIFO_SIZE - count) < bytesToWrite)
         {
-            m_outFifoPtr->countChanged.wait(&m_outFifoPtr->mutex);
+            if (!m_outFifoPtr->countChanged.wait(&m_outFifoPtr->mutex, 100))
+            {
+                // An unavailable or suspended audio device must not stop the decoder.
+                // Drop stale PCM so live metering and a recovering output stay current.
+                m_outFifoPtr->tail = m_outFifoPtr->head;
+                m_outFifoPtr->count = 0;
+            }
             count = m_outFifoPtr->count;
         }
         m_outFifoPtr->mutex.unlock();

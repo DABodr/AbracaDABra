@@ -28,6 +28,8 @@
 #define AUDIOOUTPUTQT_H
 
 #include <QAudioSink>
+#include <QAudioFormat>
+#include <QByteArray>
 #include <QElapsedTimer>
 #include <QIODevice>
 #include <QMediaDevices>
@@ -88,6 +90,7 @@ public:
     void start();
     void stop();
     void setBuffer(audioFifo_t *buffer);
+    void setOutputFormat(const QAudioFormat &format);
 
     qint64 readData(char *data, qint64 maxlen) override;
     qint64 writeData(const char *data, qint64 len) override;
@@ -103,8 +106,13 @@ private:
     uint8_t m_bytesPerFrame;
     uint32_t m_sampleRate_kHz;
     uint8_t m_numChannels;
+    uint32_t m_outputSampleRate = 0;
+    uint8_t m_outputNumChannels = 0;
+    QAudioFormat::SampleFormat m_outputSampleFormat = QAudioFormat::Int16;
+    QByteArray m_conversionBuffer;
     float m_muteFactor;
     bool m_doStop = false;
+    qint64 readPcm16(char *data, qint64 len);
 
     std::atomic<bool> m_muteFlag = false;
     std::atomic<bool> m_stopFlag = false;

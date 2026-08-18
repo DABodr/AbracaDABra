@@ -29,9 +29,11 @@
 
 #include <QCloseEvent>
 #include <QDesktopServices>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QFontDatabase>
 #include <QItemSelection>
+#include <QJsonObject>
 #include <QLoggingCategory>
 #include <QPalette>
 #include <QQuickImageProvider>
@@ -305,6 +307,16 @@ public:
     Q_INVOKABLE void deleteEnsembleFromServiceList(int id, const QString &channelName);
     Q_INVOKABLE void permissionsGranted(const QUrl &path);
 
+    // State and controls exposed by the optional localhost-only web dashboard.
+    QJsonObject webSnapshot() const;
+    QJsonObject webAudioLevels() const;
+    QByteArray webSlideshowPng() const;
+    bool webTuneFrequency(uint32_t frequency);
+    bool webSelectService(uint64_t serviceId);
+    bool webTogglePlayback();
+    void webToggleMute();
+    void webSetVolume(int volume);
+
     bool eventFilter(QObject *obj, QEvent *event) override;
 
     MessageBoxBackend *messageBoxBackend() const { return m_messageBoxBackend; }
@@ -344,6 +356,7 @@ signals:
     void showInfoMessage(const QString &message, int type);
     void requestActivate();
     void requestPermissions(const QString &basePath);
+    void webAudioPcm(const QByteArray &data, int sampleRate, int numChannels);
 
 private:
     enum Instance
@@ -422,6 +435,11 @@ private:
     QString m_audioRecScheduleFilename;
     Settings *m_settings;
     bool m_isPlaying = false;
+    uint32_t m_webResumeFrequency = 0;
+    uint64_t m_webResumeServiceId = 0;
+    float m_webAudioLevelLeft = 0.0f;
+    float m_webAudioLevelRight = 0.0f;
+    QElapsedTimer m_webAudioLevelTimer;
     bool m_deviceChangeRequested = false;
     bool m_exitRequested = false;
     bool m_skipSaveSettings = false;

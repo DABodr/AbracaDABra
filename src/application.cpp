@@ -27,6 +27,7 @@
 #include "application.h"
 
 #include <QActionGroup>
+#include <QBuffer>
 #include <QClipboard>
 #include <QDebug>
 #include <QDesktopServices>
@@ -37,6 +38,8 @@
 #include <QJsonObject>
 #include <QLoggingCategory>
 #include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QNetworkProxy>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -47,6 +50,7 @@
 #include <QTextDocument>
 #include <QUrl>
 #include <QtGlobal>
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #ifdef Q_OS_ANDROID
@@ -160,6 +164,13 @@ static void jniPreviousFavorite(JNIEnv *, jclass)
 #endif
 
 Q_LOGGING_CATEGORY(application, "Application", QtInfoMsg)
+
+namespace
+{
+QMutex webAudioLevelMutex;
+std::atomic<quint64> webAudioSelections{0};
+std::atomic<quint64> webAudioDataFrames{0};
+}
 
 const QString Application::appName("AbracaDABra");
 const QString Application::slsDumpPatern("SLS/{serviceId}/{contentNameWithExt}");
@@ -618,9 +629,15 @@ Application::Application(const QString &iniFilename, const QString &iniSlFilenam
     connect(m_radioControl, &RadioControl::dlDataGroup_Announcement, m_dlDecoder[Instance::Announcement], &DLDecoder::newDataGroup,
             Qt::QueuedConnection);
     connect(m_radioControl, &RadioControl::audioServiceSelection, this, &Application::onAudioServiceSelection, Qt::QueuedConnection);
+    connect(
+        m_radioControl, &RadioControl::audioServiceSelection, this,
+        [](const RadioControlServiceComponent &) { webAudioSelections.fetch_add(1, std::memory_order_relaxed); }, Qt::DirectConnection);
     connect(m_radioControl, &RadioControl::audioServiceSelection, m_dlDecoder[Instance::Service], &DLDecoder::reset, Qt::QueuedConnection);
     connect(m_radioControl, &RadioControl::audioServiceSelection, m_dlDecoder[Instance::Announcement], &DLDecoder::reset, Qt::QueuedConnection);
     connect(m_radioControl, &RadioControl::audioData, m_audioDecoder, &AudioDecoder::decodeData, Qt::QueuedConnection);
+    connect(
+        m_radioControl, &RadioControl::audioData, this,
+        [](RadioControlAudioData *) { webAudioDataFrames.fetch_add(1, std::memory_order_relaxed); }, Qt::DirectConnection);
     connect(m_settingsBackend, &SettingsBackend::tiiModeChanged, m_radioControl, &RadioControl::setTii, Qt::QueuedConnection);
 
     // service stopped
@@ -647,6 +664,17 @@ Application::Application(const QString &iniFilename, const QString &iniSlFilenam
     connect(m_dlDecoder[Instance::Announcement], &DLDecoder::resetTerminal, this, &Application::onDLReset_Announcement);
 
     connect(m_audioDecoder, &AudioDecoder::audioParametersInfo, this, &Application::onAudioParametersInfo, Qt::QueuedConnection);
+    connect(m_audioDecoder, &AudioDecoder::pcmData, this, &Application::webAudioPcm, Qt::QueuedConnection);
+    connect(
+        m_audioDecoder, &AudioDecoder::audioLevels, this,
+        [this](float left, float right)
+        {
+            const QMutexLocker locker(&webAudioLevelMutex);
+            m_webAudioLevelLeft = left;
+            m_webAudioLevelRight = right;
+            m_webAudioLevelTimer.restart();
+        },
+        Qt::DirectConnection);
     connect(m_radioControl, &RadioControl::audioServiceSelection, m_audioDecoder, &AudioDecoder::start, Qt::QueuedConnection);
 
     // audio output is controlled by signals from decoder
@@ -1392,6 +1420,183 @@ void Application::setChannelIndex(int index)
     checkAudioRecording(AudioRecMsg_ChannelChange, setChannelIndexCallback);
 }
 
+QJsonObject Application::webSnapshot() const
+{
+    QJsonObject radio;
+    radio["frequency"] = static_cast<qint64>(m_frequency);
+    radio["channelIndex"] = m_ui->channelIndex();
+    radio["frequencyLabel"] = m_ui->frequencyLabel();
+    radio["ensemble"] = m_ui->ensembleLabel();
+    radio["ensembleId"] = QString::number(m_ui->ensembleId(), 16).toUpper();
+    radio["service"] = m_ui->serviceLabel();
+    radio["serviceId"] = QString::number(ServiceListId(m_SId.value(), m_SCIdS).value());
+    radio["programType"] = m_ui->programTypeLabel();
+    radio["audioEncoding"] = m_ui->audioEncodingLabel();
+    radio["stereo"] = m_ui->stereoLabel();
+    radio["protection"] = m_ui->protectionLabel();
+    radio["bitrate"] = m_ui->audioBitrateLabel();
+    radio["snr"] = m_ui->snrLabel();
+    radio["signalQuality"] = m_ui->signalQualityLevel();
+    radio["dynamicLabel"] = m_ui->dlService();
+    radio["muted"] = m_ui->isMuted();
+    radio["volume"] = m_ui->audioVolume();
+    radio["playing"] = m_isPlaying;
+    radio["playbackEnabled"] = m_isPlaying || m_webResumeFrequency != 0 || m_webResumeServiceId != 0;
+    radio["tuneEnabled"] = m_ui->tuneEnabled();
+    radio["serviceSelectionEnabled"] = m_ui->serviceSelectionEnabled();
+    radio["slideshowRevision"] = m_slsBackend[Instance::Service] == nullptr ? QString() : m_slsBackend[Instance::Service]->slidePath();
+
+    QJsonArray services;
+    for (ServiceListConstIterator it = m_serviceList->serviceListBegin(); it != m_serviceList->serviceListEnd(); ++it)
+    {
+        const ServiceListItem *service = *it;
+        uint32_t serviceFrequency = 0;
+        bool belongsToCurrentEnsemble = m_frequency == 0;
+        for (int ensembleIndex = 0; ensembleIndex < service->numEnsembles(); ++ensembleIndex)
+        {
+            const EnsembleListItem *ensemble = service->getEnsemble(ensembleIndex);
+            if (ensemble != nullptr && (m_frequency == 0 || ensemble->frequency() == m_frequency))
+            {
+                serviceFrequency = ensemble->frequency();
+                belongsToCurrentEnsemble = true;
+                break;
+            }
+        }
+        if (!belongsToCurrentEnsemble)
+        {
+            continue;
+        }
+
+        QJsonObject item;
+        item["id"] = QString::number(service->id().value());
+        item["sid"] = QString::number(service->SId().value(), 16).toUpper();
+        item["scids"] = service->SCIdS();
+        item["label"] = service->label();
+        item["frequency"] = static_cast<qint64>(serviceFrequency);
+        services.append(item);
+    }
+    radio["services"] = services;
+    return radio;
+}
+
+QJsonObject Application::webAudioLevels() const
+{
+    const QMutexLocker locker(&webAudioLevelMutex);
+    const bool fresh = m_isPlaying && m_webAudioLevelTimer.isValid() && m_webAudioLevelTimer.elapsed() < 500;
+    return QJsonObject{{"left", fresh ? m_webAudioLevelLeft : 0.0f},
+                       {"right", fresh ? m_webAudioLevelRight : 0.0f},
+                       {"fresh", fresh},
+                       {"ageMs", m_webAudioLevelTimer.isValid() ? m_webAudioLevelTimer.elapsed() : -1},
+                       {"selections", static_cast<qint64>(webAudioSelections.load(std::memory_order_relaxed))},
+                       {"dataFrames", static_cast<qint64>(webAudioDataFrames.load(std::memory_order_relaxed))}};
+}
+
+QByteArray Application::webSlideshowPng() const
+{
+    if (m_slsBackend[Instance::Service] == nullptr || m_slsBackend[Instance::Service]->provider() == nullptr)
+    {
+        return {};
+    }
+
+    QPixmap pixmap = m_slsBackend[Instance::Service]->provider()->requestPixmap(QString(), nullptr, QSize());
+    if (pixmap.isNull())
+    {
+        return {};
+    }
+
+    QByteArray png;
+    QBuffer buffer(&png);
+    buffer.open(QIODevice::WriteOnly);
+    pixmap.save(&buffer, "PNG");
+    return png;
+}
+
+bool Application::webTuneFrequency(uint32_t frequency)
+{
+    const int index = m_channelListModel->findFrequency(frequency);
+    if (index < 0 || !m_ui->tuneEnabled())
+    {
+        return false;
+    }
+    setChannelIndex(index);
+    return true;
+}
+
+bool Application::webSelectService(uint64_t serviceId)
+{
+    const ServiceListId id(serviceId);
+    ServiceListConstIterator it = m_serviceList->findService(id);
+    if (!id.isValid() || !id.isService() || it == m_serviceList->serviceListEnd())
+    {
+        return false;
+    }
+
+    // A service can be broadcast by several ensembles. The web list only shows
+    // services belonging to the currently tuned mux, so pin the service source
+    // to that frequency before selecting it instead of using its last source.
+    int ensembleIndex = -1;
+    for (int index = 0; index < (*it)->numEnsembles(); ++index)
+    {
+        const EnsembleListItem *ensemble = (*it)->getEnsemble(index);
+        if (ensemble != nullptr && ensemble->frequency() == m_frequency)
+        {
+            ensembleIndex = index;
+            break;
+        }
+    }
+    if (ensembleIndex < 0)
+    {
+        return false;
+    }
+    (*it)->setCurrentEnsembleIdx(ensembleIndex);
+
+    if (ServiceListId(m_SId.value(), m_SCIdS) == id)
+    {
+        // The requested service is already selected on this mux.
+        populateServiceSourcesMenu();
+        return true;
+    }
+    selectService(id);
+    return true;
+}
+
+bool Application::webTogglePlayback()
+{
+    if (m_isPlaying)
+    {
+        m_webResumeFrequency = m_frequency;
+        m_webResumeServiceId = ServiceListId(m_SId.value(), m_SCIdS).value();
+        stop();
+        return true;
+    }
+
+    const ServiceListId serviceId(m_webResumeServiceId);
+    if (serviceId.isValid() && serviceId.isService() && m_serviceList->findService(serviceId) != m_serviceList->serviceListEnd())
+    {
+        selectService(serviceId);
+        return true;
+    }
+
+    const int index = m_channelListModel->findFrequency(m_webResumeFrequency);
+    if (index >= 0)
+    {
+        setChannelIndex(index);
+        return true;
+    }
+
+    return false;
+}
+
+void Application::webToggleMute()
+{
+    toggleMute();
+}
+
+void Application::webSetVolume(int volume)
+{
+    m_ui->audioVolume(qBound(0, volume, 100));
+}
+
 void Application::onBandScanStart()
 {
     stop();
@@ -1639,7 +1844,7 @@ void Application::selectService(const ServiceListId &serviceId)
         auto index = m_slModel->index(r, 0);
         if (m_slModel->id(index) == serviceId)
         {  // found
-            m_slSelectionModel->select(index, QItemSelectionModel::Select | QItemSelectionModel::Current);
+            m_slSelectionModel->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Current);
             return;
         }
     }

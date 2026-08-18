@@ -31,6 +31,7 @@
 
 #include <QByteArray>
 #include <QDataStream>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QObject>
 
@@ -77,6 +78,8 @@ signals:
     void switchAudio(audioFifo_t *buffer);
     void stopAudio();
     void audioParametersInfo(const AudioParameters &params);
+    void audioLevels(float left, float right);
+    void pcmData(const QByteArray &data, int sampleRate, int numChannels);
 
 protected:
     enum class PlaybackState
@@ -100,8 +103,10 @@ protected:
     dabsdrDecoderId_t m_inputDataDecoderId;
     int m_outFifoIdx;
     audioFifo_t *m_outFifoPtr;
+    QElapsedTimer m_audioLevelTimer;
 
     void setOutput(int sampleRate, int numChannels);
+    void updateAudioLevels(const int16_t *samples, size_t sampleCount, int numChannels);
 
     virtual bool isAACHandleValid() const = 0;
     void readAACHeader();

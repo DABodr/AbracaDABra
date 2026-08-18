@@ -81,6 +81,8 @@ qt_add_executable(${TARGET} MANUAL_FINALIZATION
     main.cpp
     application.cpp
     application.h
+    webserver.cpp
+    webserver.h
 
     dabtables.h
     dabtables.cpp

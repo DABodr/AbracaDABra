@@ -30,6 +30,7 @@
 #include <QFutureWatcher>
 #include <QGeoPositionInfoSource>
 #include <QItemSelectionModel>
+#include <QJsonObject>
 #include <QQmlApplicationEngine>
 #include <QQuickView>
 #include <cmath>
@@ -148,6 +149,9 @@ public:
     ChannelSelectionModel *channelSelectionModel() const { return m_channelSelectionModel; }
     MessageBoxBackend *messageBoxBackend() const { return m_messageBoxBackend; }
     ContextMenuModel *menuModel() const { return m_contextMenuModel; }
+
+    // Read-only snapshot used by the optional local web server.
+    Q_INVOKABLE QJsonObject webSnapshot() const;
 
 signals:
     void scanStarts();

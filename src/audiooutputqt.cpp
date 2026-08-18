@@ -78,20 +78,14 @@ void AudioOutputQt::start(audioFifo_t *buffer)
     format.setSampleRate(sRate);
     format.setSampleFormat(QAudioFormat::Int16);
     format.setChannelCount(numCh);
-    if (numCh > 1)
-    {
-        format.setChannelConfig(QAudioFormat::ChannelConfigStereo);
-    }
-    else
-    {
-        format.setChannelConfig(QAudioFormat::ChannelConfigMono);
-    }
 
     if (!m_currentAudioDevice.isFormatSupported(format))
     {
-        qWarning() << "Default format not supported - trying to use preferred";
-        format = m_currentAudioDevice.preferredFormat();
+        const QAudioFormat preferred = m_currentAudioDevice.preferredFormat();
+        qWarning() << "PCM Int16 format not supported" << format << "preferred format is" << preferred;
+        format = preferred;
     }
+    qCInfo(audioOutput) << "Starting Qt audio output with" << format;
 
     if (nullptr != m_audioSink)
     {
@@ -115,6 +109,7 @@ void AudioOutputQt::start(audioFifo_t *buffer)
     // start IO device
     m_ioDevice->close();
     m_ioDevice->setBuffer(m_currentFifoPtr);
+    m_ioDevice->setOutputFormat(format);
     m_ioDevice->start();
     m_audioSink->start(m_ioDevice);
 
@@ -377,6 +372,13 @@ void AudioIODevice::setBuffer(audioFifo_t *buffer)
     m_muteFactor = powf(10, AUDIOOUTPUT_FADE_MIN_DB / (20.0 * AUDIOOUTPUT_FADE_TIME_MS * m_sampleRate_kHz));
 }
 
+void AudioIODevice::setOutputFormat(const QAudioFormat &format)
+{
+    m_outputSampleRate = static_cast<uint32_t>(format.sampleRate());
+    m_outputNumChannels = static_cast<uint8_t>(format.channelCount());
+    m_outputSampleFormat = format.sampleFormat();
+}
+
 void AudioIODevice::start()
 {
     m_stopFlag = false;
@@ -413,6 +415,52 @@ void AudioIODevice::stop()
 }
 
 qint64 AudioIODevice::readData(char *data, qint64 len)
+{
+    const bool directPcm16 = m_outputSampleFormat == QAudioFormat::Int16 && m_outputSampleRate == m_inFifoPtr->sampleRate &&
+                             m_outputNumChannels == m_numChannels;
+    if (directPcm16)
+    {
+        return readPcm16(data, len);
+    }
+
+    if (m_outputSampleFormat != QAudioFormat::Float || m_outputSampleRate == 0 || m_outputNumChannels == 0)
+    {
+        qCWarning(audioOutput) << "Unsupported audio conversion target" << m_outputSampleRate << m_outputNumChannels << m_outputSampleFormat;
+        memset(data, 0, len);
+        return len;
+    }
+
+    const qint64 outputFrameBytes = static_cast<qint64>(m_outputNumChannels) * sizeof(float);
+    const qint64 outputFrames = len / outputFrameBytes;
+    if (outputFrames <= 0)
+    {
+        return 0;
+    }
+    const qint64 sourceFrames = qMax<qint64>(1, (outputFrames * m_inFifoPtr->sampleRate + m_outputSampleRate - 1) / m_outputSampleRate);
+    const qint64 sourceBytes = sourceFrames * m_bytesPerFrame;
+    m_conversionBuffer.resize(sourceBytes);
+    const qint64 sourceBytesRead = readPcm16(m_conversionBuffer.data(), sourceBytes);
+    if (sourceBytesRead <= 0)
+    {
+        return sourceBytesRead;
+    }
+
+    const qint64 availableSourceFrames = sourceBytesRead / m_bytesPerFrame;
+    const int16_t *source = reinterpret_cast<const int16_t *>(m_conversionBuffer.constData());
+    float *output = reinterpret_cast<float *>(data);
+    for (qint64 outputFrame = 0; outputFrame < outputFrames; ++outputFrame)
+    {
+        const qint64 sourceFrame = qMin<qint64>(availableSourceFrames - 1, outputFrame * m_inFifoPtr->sampleRate / m_outputSampleRate);
+        for (uint8_t channel = 0; channel < m_outputNumChannels; ++channel)
+        {
+            const uint8_t sourceChannel = m_numChannels == 1 ? 0 : qMin<uint8_t>(channel, m_numChannels - 1);
+            *output++ = source[sourceFrame * m_numChannels + sourceChannel] / 32768.0f;
+        }
+    }
+    return outputFrames * outputFrameBytes;
+}
+
+qint64 AudioIODevice::readPcm16(char *data, qint64 len)
 {
     if (m_doStop || (0 == len))
     {
@@ -739,17 +787,22 @@ qint64 AudioIODevice::bytesAvailable() const
     int64_t count = m_inFifoPtr->count;
     m_inFifoPtr->mutex.unlock();
 
-#ifdef Q_OS_ANDROID
-    // On Android, always report data available when device is open and not stopping.
+    // Always report data available when the device is open and not stopping.
     // readData() handles producing silence when FIFO is empty.
-    // Returning 0 causes some Android audio implementations to transition to IdleState,
+    // Returning 0 causes some audio implementations (including Windows WASAPI) to transition to IdleState,
     // which stops pulling data and creates a deadlock when the decoder recovers.
     if (!m_stopFlag && isOpen() && count == 0)
     {
         return 4096;
     }
-#endif
 
+    if (m_outputSampleRate > 0 && m_outputNumChannels > 0 &&
+        (m_outputSampleFormat != QAudioFormat::Int16 || m_outputSampleRate != m_inFifoPtr->sampleRate || m_outputNumChannels != m_numChannels))
+    {
+        const qint64 outputSampleBytes = m_outputSampleFormat == QAudioFormat::Float ? sizeof(float) : sizeof(int16_t);
+        const qint64 sourceFrames = count / m_bytesPerFrame;
+        return sourceFrames * m_outputSampleRate / m_inFifoPtr->sampleRate * m_outputNumChannels * outputSampleBytes;
+    }
     return count;
 }
 

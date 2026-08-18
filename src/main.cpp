@@ -26,13 +26,16 @@
 
 #include <QByteArrayView>
 #include <QCommandLineParser>
+#include <QDebug>
 #include <QFontDatabase>
 #include <QLibraryInfo>
 #include <QQmlApplicationEngine>
 #include <QTranslator>
+#include <memory>
 
 #include "application.h"
 #include "config.h"
+#include "webserver.h"
 
 #if HAVE_QTWIDGETS
 #include <QApplication>
@@ -108,11 +111,33 @@ int main(int argc, char *argv[])
 
         parser.addOption(slFileOption);
 
+        QCommandLineOption webServerOption(QStringList() << "web-server", QObject::tr("Enable the local scanner web interface."));
+        parser.addOption(webServerOption);
+        QCommandLineOption webPortOption(QStringList() << "web-port", QObject::tr("Port used by the local scanner web interface."), "port", "8080");
+        parser.addOption(webPortOption);
+        QCommandLineOption webLanOption(QStringList() << "web-lan",
+                                        QObject::tr("Allow password-protected web access from the local network."));
+        parser.addOption(webLanOption);
+
         // Process the actual command line arguments given by the user
         parser.process(guiApp);
 
         QString iniFile = parser.value(iniFileOption);
         QString slFile = parser.value(slFileOption);
+        bool webServerEnabled = parser.isSet(webServerOption);
+        const bool webLanEnabled = parser.isSet(webLanOption);
+        const QByteArray webPassword = qgetenv("ABRACADABRA_WEB_PASSWORD");
+        bool webPortOk = false;
+        quint16 webPort = parser.value(webPortOption).toUShort(&webPortOk);
+        if (!webPortOk || webPort == 0)
+        {
+            parser.showHelp(1);
+        }
+        if (webLanEnabled && (!webServerEnabled || webPassword.size() < 8))
+        {
+            qCritical() << "LAN web access requires --web-server and ABRACADABRA_WEB_PASSWORD with at least 8 characters.";
+            return 1;
+        }
 
 #ifdef Q_OS_LINUX
         // Set icon
@@ -174,6 +199,15 @@ int main(int argc, char *argv[])
 #endif
 
         Application app(iniFile, slFile);
+        std::unique_ptr<WebServer> webServer;
+        if (webServerEnabled)
+        {
+            webServer = std::make_unique<WebServer>(&app, app.scannerBackend(), webLanEnabled, webPassword);
+            if (!webServer->start(webPort))
+            {
+                qCritical() << "Unable to start scanner web interface:" << webServer->errorString();
+            }
+        }
         QObject::connect(
             app.qmlEngine(), &QQmlApplicationEngine::objectCreationFailed, &guiApp, []() { QCoreApplication::exit(-1); }, Qt::QueuedConnection);
 

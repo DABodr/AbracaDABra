@@ -42,8 +42,33 @@ Arch Linux users can install AbracaDABra from the <a href="https://aur.archlinux
 * Dark theme is supported on all platforms
 * Localization to German, Czech and Polish (not complete)
 
-The AbracaDABra desktop application is available for free and will remain so in the future. 
-However, if you like it, you can [buy me a beer](https://www.buymeacoffee.com/kejpi) 🍺
+The AbracaDABra desktop application is available for free and will remain so in the future. However, if you like it, you can [buy me a beer](https://www.buymeacoffee.com/kejpi) 🍺
+
+### Local web dashboard (experimental)
+
+The radio and scanner can be monitored and controlled from a web browser. The dashboard shows live signal information, the current ensemble and service, dynamic label, slideshow, discovered services and scanned multiplexes. It can tune a Band III channel, select a service, control local volume and mute, and start or stop the scanner. The phone button in the player starts or stops a separate 16-bit PCM stream on the browser device while local playback continues on the computer.
+
+The feature is disabled by default and listens on localhost only.
+
+```bash
+AbracaDABra --web-server
+AbracaDABra --web-server --web-port 8081
+```
+
+Open `http://localhost:8080` after the application starts. This default mode remains restricted to the same computer.
+
+To allow password-protected access from the local network, set a password of at least eight characters and enable LAN mode:
+
+```powershell
+$env:ABRACADABRA_WEB_PASSWORD = "choose-a-strong-password"
+AbracaDABra --web-server --web-lan --web-port 18082
+```
+
+Open `http://<computer-ip>:18082/` from another device and authenticate with user `abracadabra` and the chosen password. The Windows package also includes `Lancer-AbracaDABra-Reseau.bat`, which asks for the password without displaying it and lists the available addresses.
+
+LAN mode uses HTTP Basic authentication but does not provide TLS. Use it only on a trusted private network or through a private VPN. Do not forward the port directly from an Internet router.
+
+For private remote access, the localhost-only mode can be published through Tailscale Serve. This keeps the dashboard on the loopback interface while Tailscale provides tailnet authentication and HTTPS. Browser audio requires roughly 1.6 Mbit/s per listener.
 
 ## Application interface
 
